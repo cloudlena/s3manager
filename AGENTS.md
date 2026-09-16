@@ -22,6 +22,10 @@ There is no database; S3 is the sole source of truth.
 
 Static assets and templates are embedded into the binary via `//go:embed`, and BeerCSS is vendored rather than loaded from a CDN so the app works offline. The icon font is a subset — see `web/static/css/ICONS.md` before adding a new `<i>` icon.
 
+**Auth** (`internal/app/s3manager/auth/`): Optional login in front of the whole app, independent of the S3 credentials. `Authenticator` is the extension point — `NewAnonymous` backs `AUTH_PROVIDER=none`, `NewOIDC` implements the authorization code flow with PKCE via `coreos/go-oidc` and `x/oauth2`. The result lives in an encrypted `gorilla/sessions` cookie, so the app stays stateless. `auth.Middleware` puts an `Identity` (with a `Role`) into the request context; `auth.RequireRole` guards the mutating routes.
+
+Roles only ever subtract: `Options` is a global cap, so `effectiveOptions` (`permissions.go`) ANDs each capability with the role and never assigns from it, and a route the configuration disables is not registered at all. `permissions_internal_test.go` pins that invariant.
+
 ### Non-obvious behavior
 
 - `HandleBucketView` has two listing paths, picked by `cursorPagingPossible`: the default name-ascending view is listed one page at a time through S3's own `StartAfter`/`MaxKeys` paging (`listObjectPage`), which is why it has no total count; every other view (other sorts, search, `All`, versions) needs the whole prefix and falls back to a scan capped at `maxScanObjects` (`listAllObjects`).
