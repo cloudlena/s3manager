@@ -14,6 +14,11 @@ lint:
 test:
 	go test -race -cover ./...
 
+# Runs the tests that need AWS Emulator. See scripts/test-emulator.sh.
+.PHONY: test-emulator
+test-emulator:
+	scripts/test-emulator.sh
+
 .PHONY: build-image
 build-image:
 	podman build -t s3manager .
