@@ -7,6 +7,28 @@ on:
   pull_request:
 
 jobs:
+  emulator:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v7
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Install AWS Emulator
+        run: |
+          base=https://downloads.aws.com/aws-emulator/packages/aws-emulator/LTS/latest
+          curl -fsSLo aws-emulator.deb "$base/aws-emulator_amd64.deb"
+          curl -fsSLo aws-emulator.deb.sig "$base/aws-emulator_amd64.deb.sig"
+          curl -fsSLo aws-publishing.asc https://downloads.aws.com/keys/gpg/current.asc
+          gpg --import aws-publishing.asc
+          gpg --fingerprint ssm-publishing@amazon.com | grep -q "98BC F336 A3BE 53B7 34E9  67C5 2E5B F49B D940 F624"
+          gpg --verify aws-emulator.deb.sig aws-emulator.deb
+          sudo apt-get install -y ./aws-emulator.deb
+          aws-emulator -v
+      - name: Run emulator tests
+        run: make test-emulator
   verify:
     runs-on: ubuntu-latest
     steps:

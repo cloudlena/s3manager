@@ -7,6 +7,7 @@ make build
 make run
 make test
 make lint
+make test-emulator # needs the aws-emulator binary; see Testing
 go test -run TestHandleBucketsView ./internal/app/s3manager/  # single test
 podman compose up  # two RustFS instances at localhost:9000 and :9002; app at localhost:8080
 ```
@@ -32,6 +33,8 @@ Static assets and templates are embedded into the binary via `//go:embed`, and B
 ## Testing
 
 Tests live alongside source files: each handler file has a corresponding `_test.go` in package `s3manager_test`, and the few tests of unexported helpers use `*_internal_test.go` in package `s3manager`. Handler tests use the `S3` mock in `mocks/s3.go`, which moq generates — regenerate with `go generate ./...` if the interface changes. Tests use `github.com/matryer/is` for assertions.
+
+`emulator_test.go` (build tag `emulator`) runs the handlers, wired like `main.go`, against a real S3 API served by [AWS Emulator](https://github.com/aws/aws-emulator). `make test-emulator` (`scripts/test-emulator.sh`) starts the emulator on a free port without request authentication, sets `S3MANAGER_EMULATOR_ENDPOINT` and stops it afterwards. `make test` does not build the file, and with the tag but without that variable the test is skipped. The emulator is a Linux binary, installed from its deb/rpm package, and is looked up on `PATH` or in `AWS_EMULATOR_BIN`. CI runs it in the separate `emulator` job.
 
 ## Instructions
 
