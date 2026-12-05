@@ -22,6 +22,7 @@ import (
 	"github.com/cloudlena/s3manager/internal/app/s3manager"
 	"github.com/gorilla/mux"
 	"github.com/matryer/is"
+	"github.com/minio/minio-go/v7"
 )
 
 // emulatorEndpointEnv names the environment variable that holds the address of a
@@ -35,6 +36,9 @@ type emulatorApp struct {
 	server *httptest.Server
 	// s3 is a client for the emulator's endpoint, for fetching presigned links.
 	s3 *http.Client
+	// client is the instance's own S3 client, for setup and cleanup that
+	// should not depend on the handlers under test.
+	client s3manager.S3
 }
 
 // newEmulatorApp starts the app against the emulator, skipping the test if no
@@ -89,11 +93,17 @@ func newEmulatorApp(t *testing.T) *emulatorApp {
 	r.Handle("/{instance}/api/buckets/{bucketName}/objects/{objectName:.*}", withInstanceAndOptions(s3manager.HandleGetObject)).Methods(http.MethodGet)
 	r.Handle("/{instance}/api/buckets/{bucketName}", withInstance(s3manager.HandleDeleteBucket)).Methods(http.MethodDelete)
 
+	instance, err := instances.Get("emulator")
+	if err != nil {
+		t.Fatalf("error getting S3 instance: %v", err)
+	}
+
 	server := httptest.NewServer(r)
 	t.Cleanup(server.Close)
 
 	return &emulatorApp{
 		server: server,
+		client: instance.Client,
 		s3: &http.Client{Transport: &http.Transport{
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec
 		}},
@@ -142,11 +152,19 @@ func (a *emulatorApp) createBucket(t *testing.T, name string) {
 	is.Equal(resp.StatusCode, http.StatusCreated)
 
 	t.Cleanup(func() {
-		// Whatever is left in the bucket has to go before the bucket can.
-		resp := a.do(t, http.MethodPost, "/api/buckets/"+name+"/objects/bulk-delete", "application/json", strings.NewReader(`{"keys":["/"]}`))
-		_ = resp.Body.Close()
-		resp = a.do(t, http.MethodDelete, "/api/buckets/"+name, "", nil)
-		_ = resp.Body.Close()
+		// Whatever is left in the bucket has to go before the bucket can. It is
+		// emptied through the S3 client rather than the bulk-delete handler, so
+		// that emptying doesn't depend on the handler under test.
+		ctx := context.WithoutCancel(t.Context())
+		objects := a.client.ListObjects(ctx, name, minio.ListObjectsOptions{Recursive: true})
+		for removeErr := range a.client.RemoveObjects(ctx, name, objects, minio.RemoveObjectsOptions{}) {
+			t.Errorf("error removing object %s: %v", removeErr.ObjectName, removeErr.Err)
+		}
+
+		resp := a.do(t, http.MethodDelete, "/api/buckets/"+name, "", nil)
+		if resp.StatusCode != http.StatusNoContent {
+			t.Errorf("deleting bucket %s: got status %d, want %d: %s", name, resp.StatusCode, http.StatusNoContent, bodyOf(t, resp))
+		}
 	})
 }
 
