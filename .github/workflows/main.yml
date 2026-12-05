@@ -22,9 +22,12 @@ jobs:
           curl -fsSLo aws-emulator.deb "$base/aws-emulator_amd64.deb"
           curl -fsSLo aws-emulator.deb.sig "$base/aws-emulator_amd64.deb.sig"
           curl -fsSLo aws-publishing.asc https://downloads.aws.com/keys/gpg/current.asc
-          gpg --import aws-publishing.asc
-          gpg --fingerprint ssm-publishing@amazon.com | grep -q "98BC F336 A3BE 53B7 34E9  67C5 2E5B F49B D940 F624"
-          gpg --verify aws-emulator.deb.sig aws-emulator.deb
+          # current.asc may hold more than one key, so the signature is checked
+          # against a keyring that holds only the pinned one.
+          export GNUPGHOME="$(mktemp -d)"
+          gpg --batch --import aws-publishing.asc
+          gpg --batch --export 98BCF336A3BE53B734E967C52E5BF49BD940F624 > pinned.gpg
+          gpgv --keyring ./pinned.gpg aws-emulator.deb.sig aws-emulator.deb
           sudo apt-get install -y ./aws-emulator.deb
           aws-emulator -v
       - name: Run emulator tests
