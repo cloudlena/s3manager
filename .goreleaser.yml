@@ -1,8 +1,5 @@
 version: 2
 
-before:
-  hooks:
-    - go mod tidy
 builds:
   - env:
       - CGO_ENABLED=0
@@ -10,6 +7,11 @@ builds:
       - linux
       - windows
       - darwin
+    # Reproducible builds, so anyone can rebuild a release from its tag and
+    # check that the hashes in its provenance match.
+    flags:
+      - -trimpath
+    mod_timestamp: "{{ .CommitTimestamp }}"
 checksum:
   name_template: "checksums.txt"
 dockers_v2:

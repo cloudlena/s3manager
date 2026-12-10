@@ -125,11 +125,12 @@ podman run -p 8080:8080 -e 'ENDPOINT=s3.amazonaws.com' -e 'ACCESS_KEY_ID=XXX' -e
 
 For Kubernetes, there is a [Helm chart](https://github.com/sergeyshevch/s3manager-helm).
 
-Releases come with [SLSA Level 3](https://slsa.dev/) provenance, which can be checked with [slsa-verifier](https://github.com/slsa-framework/slsa-verifier):
+Releases and the `latest` image come with [SLSA Build Level 3](https://slsa.dev/) provenance, which can be checked with [slsa-verifier](https://github.com/slsa-framework/slsa-verifier):
 
 ```shell
-slsa-verifier verify-artifact s3manager_Linux_x86_64.tar.gz --provenance-path multiple.intoto.jsonl --source-uri github.com/cloudlena/s3manager --source-tag v1.2.3
+slsa-verifier verify-artifact s3manager_1.2.3_linux_amd64.tar.gz --provenance-path multiple.intoto.jsonl --source-uri github.com/cloudlena/s3manager --source-tag v1.2.3
 slsa-verifier verify-image docker.io/cloudlena/s3manager@sha256:... --source-uri github.com/cloudlena/s3manager --source-tag v1.2.3
+slsa-verifier verify-image docker.io/cloudlena/s3manager@sha256:... --source-uri github.com/cloudlena/s3manager --source-branch main
 ```
 
 ### Running behind a reverse proxy
