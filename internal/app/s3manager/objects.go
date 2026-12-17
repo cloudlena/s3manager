@@ -19,6 +19,7 @@ type listedObject struct {
 	LastModified     time.Time
 	Owner            string
 	Icon             string
+	IsImage          bool
 	IsFolder         bool
 	DisplayName      string
 	VersionID        string
@@ -224,12 +225,23 @@ func toListedObject(object minio.ObjectInfo, prefix string) listedObject {
 		LastModified:   object.LastModified,
 		Owner:          object.Owner.DisplayName,
 		Icon:           icon(object.Key),
+		IsImage:        isImage(object.Key),
 		IsFolder:       strings.HasSuffix(object.Key, "/"),
 		DisplayName:    strings.TrimSuffix(strings.TrimPrefix(object.Key, prefix), "/"),
 		VersionID:      object.VersionID,
 		IsLatest:       object.IsLatest,
 		IsDeleteMarker: object.IsDeleteMarker,
 	}
+}
+
+// isImage tells by its extension whether an object can be shown as a thumbnail.
+func isImage(fileName string) bool {
+	switch strings.ToLower(path.Ext(fileName)) {
+	case ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".avif", ".bmp":
+		return true
+	}
+
+	return false
 }
 
 // icon returns an icon for a file type.
