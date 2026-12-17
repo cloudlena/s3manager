@@ -14,6 +14,22 @@
     .key-cell > * { max-inline-size: 22rem; }
     .key-cell .truncate { flex: 1 1 auto; min-inline-size: 0; }
     .owner-cell > * { max-inline-size: 10rem; }
+    .thumb { inline-size: 2.5rem; block-size: 2.5rem; object-fit: cover; border-radius: 0.5rem; flex: none; }
+    /* Gallery view: the same rows laid out as a grid of large thumbnails. */
+    table.gallery thead, table.gallery td:not(.key-cell):not(:first-child):not(:last-child) { display: none; }
+    table.gallery tbody { display: grid; grid-template-columns: repeat(auto-fill, minmax(12rem, 1fr)); gap: 1rem; padding: 1rem; }
+    table.gallery tr { display: block; position: relative; border: 1px solid var(--outline-variant); border-radius: 0.75rem; overflow: hidden; }
+    table.gallery tr.version-row:not(.expanded) { display: none; }
+    table.gallery td { display: block; inline-size: auto; block-size: auto; padding: 0; }
+    table.gallery.border > tbody > tr > td { border: 0; }
+    table.gallery td:first-child { position: absolute; z-index: 1; inset: 0.25rem auto auto 0.25rem; }
+    table.gallery .key-cell > * { max-inline-size: none; flex-direction: column; align-items: stretch; padding: 0.5rem; }
+    /* The row actions show on hover or keyboard focus, over the top right of the tile. */
+    table.gallery td:last-child { display: none; position: absolute; z-index: 1; inset: 0.25rem 0.25rem auto auto; max-inline-size: calc(100% - 2.5rem); background: var(--surface-container-high); border-radius: 1.5rem; }
+    table.gallery tr:hover td:last-child, table.gallery tr:focus-within td:last-child { display: block; }
+    table.gallery td:last-child nav { flex-wrap: wrap; justify-content: flex-end; }
+    table.gallery .thumb { inline-size: 100%; block-size: 9rem; }
+    table.gallery .key-cell i { inline-size: 100%; block-size: 9rem; font-size: 4rem; }
     #dialog-edit-policy { inline-size: 90%; max-inline-size: 56rem; }
 </style>
 
@@ -126,6 +142,7 @@
             {{ end }}
         </div>
         <button class="small-round" id="search-button" onclick="performSearch()">Search</button>
+        <button class="small-round border" id="gallery-button" onclick="toggleGallery()"><i>photo</i><span>Gallery</span></button>
     </nav>
 
     {{ if .Search }}
@@ -150,7 +167,7 @@
     </nav>
 
     <article class="no-padding round border no-elevate scroll">
-        <table class="border medium-space">
+        <table id="objects-table" class="border medium-space">
             <thead>
                 <tr>
                     <th class="min">
@@ -193,6 +210,7 @@
                 {{ $openURL = printf "%s&versionId=%s" $openURL (urlquery $object.VersionID) }}
                 {{ $downloadURL = printf "%s?versionId=%s" $downloadURL (urlquery $object.VersionID) }}
                 {{ end }}
+                {{ $thumbURL := printf "%s&thumbnail=true" $openURL }}
                 <tr data-version-group="{{ $object.GroupIndex }}" class="{{ if $isCollapsedVersion }}version-row {{ end }}{{ if $object.IsDeleteMarker }}delete-marker{{ end }}">
                     <td class="min">
                         {{- /* Bulk actions operate on the object key, so only the
@@ -219,7 +237,7 @@
                         {{- else }}
                         {{- /* Clicking the name opens the object in a new tab. */}}
                         <a class="row" target="_blank" rel="noopener" href="{{ $openURL }}">
-                            <i>{{ $object.Icon }}</i>
+                            {{ if $object.IsImage }}<img class="thumb" src="{{ $thumbURL }}" loading="lazy" alt="" data-icon="{{ $object.Icon }}" onerror="thumbFallback(this)">{{ else }}<i>{{ $object.Icon }}</i>{{ end }}
                             <span class="truncate">{{ $object.DisplayName }}</span>
                         </a>
                         {{- end }}
@@ -790,6 +808,26 @@
     }
 
     // --- Bulk actions ---------------------------------------------------
+
+    // A thumbnail that can't be shown (e.g. the stored content type isn't an
+    // image) falls back to the file icon.
+    function thumbFallback(img) {
+        const icon = document.createElement('i');
+        icon.textContent = img.dataset.icon;
+        img.replaceWith(icon);
+    }
+
+    function toggleGallery(init) {
+        var table = document.getElementById('objects-table');
+        if (!table) return;
+        if (!init) localStorage.setItem('s3manager-gallery', table.classList.toggle('gallery') ? '1' : '');
+        else table.classList.toggle('gallery', !!localStorage.getItem('s3manager-gallery'));
+        // The button offers the view you are not in.
+        const gallery = table.classList.contains('gallery');
+        document.querySelector('#gallery-button i').textContent = gallery ? 'view_list' : 'photo';
+        document.querySelector('#gallery-button span').textContent = gallery ? 'List' : 'Gallery';
+    }
+    toggleGallery(true);
 
     function toggleSelectAll() {
         const checked = document.getElementById("select-all").checked;

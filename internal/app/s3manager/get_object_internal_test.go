@@ -100,3 +100,24 @@ func TestInlineContentType(t *testing.T) {
 		})
 	}
 }
+
+func TestInlineResponseType(t *testing.T) {
+	t.Parallel()
+	is := is.New(t)
+
+	ct, sandbox, ok := inlineResponseType("image/svg+xml", true)
+	is.True(ok)
+	is.True(sandbox)
+	is.Equal(ct, "image/svg+xml")
+
+	// Without a thumbnail request an SVG stays text, so opening it can't run scripts.
+	ct, sandbox, ok = inlineResponseType("image/svg+xml", false)
+	is.True(ok)
+	is.True(!sandbox)
+	is.Equal(ct, "text/plain; charset=utf-8")
+
+	// Other +xml types are never served as they are.
+	ct, _, ok = inlineResponseType("application/xhtml+xml", true)
+	is.True(ok)
+	is.Equal(ct, "text/plain; charset=utf-8")
+}
