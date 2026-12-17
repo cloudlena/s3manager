@@ -16,7 +16,7 @@
     .owner-cell > * { max-inline-size: 10rem; }
     .thumb { inline-size: 2.5rem; block-size: 2.5rem; object-fit: cover; border-radius: 0.5rem; flex: none; }
     /* Gallery view: the same rows laid out as a grid of large thumbnails. */
-    table.gallery thead, table.gallery td:not(.key-cell):not(:first-child):not(:last-child) { display: none; }
+    table.gallery thead, table.gallery td:not(.key-cell):not(.version-cell):not(:first-child):not(:last-child) { display: none; }
     table.gallery tbody { display: grid; grid-template-columns: repeat(auto-fill, minmax(12rem, 1fr)); gap: 1rem; padding: 1rem; }
     table.gallery tr { display: block; position: relative; border: 1px solid var(--outline-variant); border-radius: 0.75rem; overflow: hidden; }
     table.gallery tr.version-row:not(.expanded) { display: none; }
@@ -237,7 +237,7 @@
                         {{- else }}
                         {{- /* Clicking the name opens the object in a new tab. */}}
                         <a class="row" target="_blank" rel="noopener" href="{{ $openURL }}">
-                            {{ if $object.IsImage }}<img class="thumb" src="{{ $thumbURL }}" loading="lazy" alt="" data-icon="{{ $object.Icon }}" onerror="thumbFallback(this)">{{ else }}<i>{{ $object.Icon }}</i>{{ end }}
+                            {{ if and $object.IsImage (le $object.Size 5242880) }}<img class="thumb" src="{{ $thumbURL }}" loading="lazy" alt="" data-icon="{{ $object.Icon }}" onerror="thumbFallback(this)">{{ else }}<i>{{ $object.Icon }}</i>{{ end }}
                             <span class="truncate">{{ $object.DisplayName }}</span>
                         </a>
                         {{- end }}
@@ -247,7 +247,7 @@
                     <td class="min">{{ formatTime $object.LastModified }}</td>
                     {{ if $.ShowVersions }}
                     <td class="min"><span title="{{ $object.VersionID }}">{{ printf "%.8s" $object.VersionID }}</span></td>
-                    <td class="min">
+                    <td class="min version-cell">
                         {{ if $object.IsLatest }}
                         <span class="chip small primary">Latest</span>
                         {{ end }}
@@ -820,8 +820,13 @@
     function toggleGallery(init) {
         var table = document.getElementById('objects-table');
         if (!table) return;
-        if (!init) localStorage.setItem('s3manager-gallery', table.classList.toggle('gallery') ? '1' : '');
-        else table.classList.toggle('gallery', !!localStorage.getItem('s3manager-gallery'));
+        // Storage can be blocked by the browser; the view then just isn't remembered.
+        try {
+            if (!init) localStorage.setItem('s3manager-gallery', table.classList.toggle('gallery') ? '1' : '');
+            else table.classList.toggle('gallery', !!localStorage.getItem('s3manager-gallery'));
+        } catch (e) {
+            if (!init) table.classList.toggle('gallery');
+        }
         // The button offers the view you are not in.
         const gallery = table.classList.contains('gallery');
         document.querySelector('#gallery-button i').textContent = gallery ? 'view_list' : 'photo';
