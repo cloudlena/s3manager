@@ -63,12 +63,12 @@ func inlineContentType(contentType string) (string, bool) {
 }
 
 // inlineResponseType is inlineContentType for a request that may be for a
-// thumbnail. An SVG shown as an <img> can't run scripts, so a thumbnail request
-// gets it as an image; the sandbox also stops scripts if the URL is opened
-// directly. This has to be checked first, as inlineContentType turns any +xml
-// type into text.
+// thumbnail, which the caller only passes for requests made by an <img>. An SVG
+// shown as an <img> can't run scripts or load anything, so it gets served as an
+// image; the restrictive CSP covers the URL being opened directly anyway. This
+// has to be checked first, as inlineContentType turns any +xml type into text.
 func inlineResponseType(contentType string, thumbnail bool) (inlineType string, sandbox, ok bool) {
-	if thumbnail && strings.HasPrefix(strings.ToLower(strings.TrimSpace(contentType)), "image/svg+xml") {
+	if thumbnail && strings.ToLower(strings.TrimSpace(strings.Split(contentType, ";")[0])) == "image/svg+xml" {
 		return contentType, true, true
 	}
 	inlineType, ok = inlineContentType(contentType)
@@ -118,10 +118,10 @@ func HandleGetObject(s3 S3, opts Options) http.HandlerFunc {
 		// body, which could turn an HTML object into stored XSS.
 		disposition, contentType := "attachment", "application/octet-stream"
 		if r.URL.Query().Get("inline") == "true" {
-			if inlineType, sandbox, ok := inlineResponseType(info.ContentType, r.URL.Query().Get("thumbnail") == "true"); ok {
+			if inlineType, sandbox, ok := inlineResponseType(info.ContentType, r.URL.Query().Get("thumbnail") == "true" && r.Header.Get("Sec-Fetch-Dest") == "image"); ok {
 				disposition, contentType = "inline", inlineType
 				if sandbox {
-					w.Header().Set("Content-Security-Policy", "sandbox")
+					w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'; style-src 'unsafe-inline'")
 				}
 			}
 		}

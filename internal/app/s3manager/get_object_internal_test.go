@@ -116,6 +116,10 @@ func TestInlineResponseType(t *testing.T) {
 	is.True(!sandbox)
 	is.Equal(ct, "text/plain; charset=utf-8")
 
+	// Only the exact SVG type counts.
+	_, sandbox, _ = inlineResponseType("image/svg+xmlfoo", true)
+	is.True(!sandbox)
+
 	// Other +xml types are never served as they are.
 	ct, _, ok = inlineResponseType("application/xhtml+xml", true)
 	is.True(ok)
