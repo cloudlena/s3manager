@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/matryer/is"
@@ -81,20 +82,17 @@ func TestSessionCookieAttributes(t *testing.T) {
 // TestSessionExpires makes sure the server refuses a session older than the
 // configured maximum age, rather than trusting the browser to drop the cookie.
 func TestSessionExpires(t *testing.T) {
-	is := is.New(t)
+	synctest.Test(t, func(t *testing.T) {
+		is := is.New(t)
+		store := newSessionStore(deriveSessionKey("secret"), "/", true, 1)
+		resp := httptest.NewRecorder()
+		is.NoErr(store.saveIdentity(resp, httptest.NewRequest(http.MethodGet, "/", nil), &Identity{Subject: "abc", Role: RoleWriter}))
+		is.True(store.identity(replay(t, resp)) != nil)
 
-	store := newSessionStore(deriveSessionKey("secret"), "/", true, 1)
-	resp := httptest.NewRecorder()
-	is.NoErr(store.saveIdentity(resp, httptest.NewRequest(http.MethodGet, "/", nil), &Identity{Subject: "abc", Role: RoleWriter}))
-
-	is.True(store.identity(replay(t, resp)) != nil) // a fresh session should be accepted
-
-	// The timestamp inside the cookie has a resolution of one second, so
-	// waiting just over two guarantees it is older than the one second limit.
-	time.Sleep(2100 * time.Millisecond)
-
-	// A new request is needed, as the store caches what it decoded per request.
-	is.Equal(store.identity(replay(t, resp)), (*Identity)(nil)) // an expired session should be refused
+		// Advance simulated time past the one-second cookie clock resolution.
+		time.Sleep(2 * time.Second)
+		is.Equal(store.identity(replay(t, resp)), (*Identity)(nil))
+	})
 }
 
 // TestSessionMaxAgeAppliesToCookie makes sure the configured age reaches the
@@ -109,7 +107,7 @@ func TestSessionMaxAgeAppliesToCookie(t *testing.T) {
 	is.Equal(session.Result().Cookies()[0].MaxAge, 1234)
 
 	pending := httptest.NewRecorder()
-	is.NoErr(store.saveLogin(pending, httptest.NewRequest(http.MethodGet, "/", nil), login{State: "state-value"}))
+	is.NoErr(store.saveLogin(pending, httptest.NewRequest(http.MethodGet, "/", nil), login{State: "state-value", Nonce: "nonce", Verifier: "verifier"}))
 	is.Equal(pending.Result().Cookies()[0].MaxAge, loginMaxAge)
 	is.Equal(store.logins.Options.MaxAge, loginMaxAge)
 	is.Equal(store.users.Options.MaxAge, 1234)
@@ -158,7 +156,7 @@ func TestLoginRoundTrip(t *testing.T) {
 	saved := httptest.NewRecorder()
 	is.NoErr(store.saveLogin(saved, httptest.NewRequest(http.MethodGet, "/", nil), pending))
 
-	taken, err := store.takeLogin(httptest.NewRecorder(), replay(t, saved))
+	taken, err := store.takeLogin(httptest.NewRecorder(), replay(t, saved), "state-value")
 
 	is.NoErr(err)
 	is.Equal(taken, pending)
@@ -171,24 +169,36 @@ func TestTakeLoginWithoutCookie(t *testing.T) {
 
 	store := newSessionStore(deriveSessionKey("secret"), "/", true, 3600)
 
-	_, err := store.takeLogin(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
+	_, err := store.takeLogin(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil), "state-value")
 
 	is.True(err != nil) // a callback without a pending login should fail
 }
 
-// TestTakeLoginIsSingleUse makes sure a callback cannot be replayed.
-func TestTakeLoginIsSingleUse(t *testing.T) {
+// A matching callback tells the browser to discard the login cookie.
+func TestTakeLoginClearsCookie(t *testing.T) {
 	is := is.New(t)
 
 	store := newSessionStore(deriveSessionKey("secret"), "/", true, 3600)
 	saved := httptest.NewRecorder()
-	is.NoErr(store.saveLogin(saved, httptest.NewRequest(http.MethodGet, "/", nil), login{State: "state-value"}))
+	is.NoErr(store.saveLogin(saved, httptest.NewRequest(http.MethodGet, "/", nil), login{State: "state-value", Nonce: "nonce", Verifier: "verifier"}))
 
 	taken := httptest.NewRecorder()
-	_, err := store.takeLogin(taken, replay(t, saved))
+	_, err := store.takeLogin(taken, replay(t, saved), "state-value")
 	is.NoErr(err)
 
-	_, err = store.takeLogin(httptest.NewRecorder(), replay(t, taken))
+	_, err = store.takeLogin(httptest.NewRecorder(), replay(t, taken), "state-value")
 
 	is.True(err != nil) // the login state must not survive its first use
+}
+
+func TestLoginExpiresOnServer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		is := is.New(t)
+		store := newSessionStore(deriveSessionKey("secret"), "/", true, 3600)
+		saved := httptest.NewRecorder()
+		is.NoErr(store.saveLogin(saved, httptest.NewRequest(http.MethodGet, "/", nil), login{State: "state-value", Nonce: "nonce", Verifier: "verifier"}))
+		time.Sleep((loginMaxAge + 1) * time.Second)
+		_, err := store.takeLogin(httptest.NewRecorder(), replay(t, saved), "state-value")
+		is.True(err != nil)
+	})
 }

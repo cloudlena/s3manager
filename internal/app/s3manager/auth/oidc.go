@@ -4,15 +4,16 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"net/url"
+	"path"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc"
 	"github.com/gorilla/mux"
@@ -151,11 +152,20 @@ func NewOIDC(ctx context.Context, config OIDCConfig) (Authenticator, error) {
 // status if it came from the app's own JavaScript rather than from navigation.
 func (a *oidcAuthenticator) Authenticate(w http.ResponseWriter, r *http.Request) (*Identity, bool) {
 	if identity := a.sessions.identity(r); identity != nil {
+		// CrossOriginProtection permits clients with neither browser header.
+		// For cookie-authenticated changes require the application's origin.
+		if r.Method != http.MethodGet && r.Header.Get("Sec-Fetch-Site") != "same-origin" {
+			origin := strings.TrimSuffix(a.config.RedirectURL, a.config.RootURL+CallbackPath)
+			if origin == "" || r.Header.Get("Origin") != origin {
+				http.Error(w, "Forbidden: same origin required", http.StatusForbidden)
+				return nil, false
+			}
+		}
 		return identity, true
 	}
 
 	loginURL := a.config.RootURL + LoginPath
-	if isAPIRequest(r) {
+	if r.Method != http.MethodGet || isAPIRequest(r) {
 		writeUnauthorized(w, loginURL)
 		return nil, false
 	}
@@ -167,25 +177,23 @@ func (a *oidcAuthenticator) Authenticate(w http.ResponseWriter, r *http.Request)
 
 // RegisterRoutes mounts the login, callback and logout endpoints.
 func (a *oidcAuthenticator) RegisterRoutes(router *mux.Router) {
+	router.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("Referrer-Policy", "same-origin")
+			next.ServeHTTP(w, r)
+		})
+	})
 	router.HandleFunc(LoginPath, a.handleLogin).Methods(http.MethodGet)
 	router.HandleFunc(CallbackPath, a.handleCallback).Methods(http.MethodGet)
 	// Logout changes state, so it is POST only: a GET could be triggered
 	// cross site by an image tag or a link prefetcher and log the user out.
-	router.HandleFunc(LogoutPath, a.handleLogout).Methods(http.MethodPost)
+	router.Handle(LogoutPath, Middleware(a)(http.HandlerFunc(a.handleLogout))).Methods(http.MethodPost)
 }
 
 // handleLogin starts the authorization code flow.
 func (a *oidcAuthenticator) handleLogin(w http.ResponseWriter, r *http.Request) {
-	state, err := randomString()
-	if err != nil {
-		httpError(w, "error starting login", err)
-		return
-	}
-	nonce, err := randomString()
-	if err != nil {
-		httpError(w, "error starting login", err)
-		return
-	}
+	state, nonce := rand.Text(), rand.Text()
 	verifier := oauth2.GenerateVerifier()
 
 	pending := login{
@@ -204,38 +212,35 @@ func (a *oidcAuthenticator) handleLogin(w http.ResponseWriter, r *http.Request) 
 
 // handleCallback completes the authorization code flow and opens the session.
 func (a *oidcAuthenticator) handleCallback(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Referrer-Policy", "no-referrer")
 	query := r.URL.Query()
-	if providerError := query.Get("error"); providerError != "" {
-		description := query.Get("error_description")
-		http.Error(w, strings.TrimSpace("Login failed: "+providerError+" "+description), http.StatusUnauthorized)
+	if len(query["state"]) != 1 || len(query["code"]) > 1 {
+		http.Error(w, "Login failed: invalid callback parameters", http.StatusBadRequest)
 		return
 	}
-
-	pending, err := a.sessions.takeLogin(w, r)
+	pending, err := a.sessions.takeLogin(w, r, query.Get("state"))
 	if err != nil {
-		httpError(w, "login expired, please try again", err)
+		http.Error(w, "Invalid or expired login, please try again", http.StatusBadRequest)
 		return
 	}
-	// A constant time comparison keeps the check from leaking the state value.
-	if subtle.ConstantTimeCompare([]byte(pending.State), []byte(query.Get("state"))) != 1 {
-		http.Error(w, "Login failed: state mismatch", http.StatusBadRequest)
+	if query.Has("error") || query.Get("code") == "" {
+		http.Error(w, "Login failed: authorization denied or missing code", http.StatusBadRequest)
 		return
 	}
-
 	ctx := oidc.ClientContext(r.Context(), a.client)
 	token, err := a.oauth.Exchange(ctx, query.Get("code"), oauth2.VerifierOption(pending.Verifier))
 	if err != nil {
-		httpError(w, "error exchanging authorization code", err)
+		http.Error(w, "Login failed: authorization code rejected", http.StatusUnauthorized)
 		return
 	}
 	rawIDToken, ok := token.Extra("id_token").(string)
 	if !ok {
-		http.Error(w, "Login failed: provider returned no ID token", http.StatusBadGateway)
+		http.Error(w, "Login failed: provider returned no ID token", http.StatusUnauthorized)
 		return
 	}
 	idToken, err := a.verifier.Verify(ctx, rawIDToken)
-	if err != nil {
-		httpError(w, "error verifying ID token", err)
+	if err != nil || idToken.Subject == "" || idToken.IssuedAt.IsZero() || !time.Now().Before(idToken.Expiry) {
+		http.Error(w, "Login failed: invalid ID token", http.StatusUnauthorized)
 		return
 	}
 	if subtle.ConstantTimeCompare([]byte(pending.Nonce), []byte(idToken.Nonce)) != 1 {
@@ -245,11 +250,14 @@ func (a *oidcAuthenticator) handleCallback(w http.ResponseWriter, r *http.Reques
 
 	identity, err := a.identityFromToken(idToken)
 	if err != nil {
-		httpError(w, "error reading ID token claims", err)
+		http.Error(w, "Login failed: invalid ID token claims", http.StatusUnauthorized)
 		return
 	}
 	if identity.Role == RoleNone {
-		log.Printf("denied login of %s: no configured group in claim %q", identity.Subject, a.config.RoleClaim)
+		if err := a.sessions.clearIdentity(w, r); err != nil {
+			httpError(w, "error closing session", err)
+			return
+		}
 		http.Error(w, "Forbidden: your account has no access to this app", http.StatusForbidden)
 		return
 	}
@@ -258,8 +266,7 @@ func (a *oidcAuthenticator) handleCallback(w http.ResponseWriter, r *http.Reques
 		httpError(w, "error opening session", err)
 		return
 	}
-
-	http.Redirect(w, r, pending.ReturnTo, http.StatusFound)
+	http.Redirect(w, r, a.safeReturnTo(pending.ReturnTo), http.StatusFound)
 }
 
 // handleLogout closes the session and, if the provider supports it, sends the
@@ -269,13 +276,17 @@ func (a *oidcAuthenticator) handleLogout(w http.ResponseWriter, r *http.Request)
 		httpError(w, "error closing session", err)
 		return
 	}
-
-	target := a.config.RootURL + "/"
-	if a.endSessionURL != "" {
-		target = a.endSessionURL + "?client_id=" + url.QueryEscape(a.config.ClientID)
+	if a.endSessionURL == "" {
+		// Redirecting to the protected root would immediately sign the user back in.
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = w.Write([]byte("Logged out of S3 Manager."))
+		return
 	}
-
-	http.Redirect(w, r, target, http.StatusFound)
+	target, _ := url.Parse(a.endSessionURL) // validated during discovery
+	query := target.Query()
+	query.Set("client_id", a.config.ClientID)
+	target.RawQuery = query.Encode()
+	http.Redirect(w, r, target.String(), http.StatusSeeOther)
 }
 
 // identityFromToken reads the app's identity out of a verified ID token.
@@ -285,6 +296,14 @@ func (a *oidcAuthenticator) identityFromToken(idToken *oidc.IDToken) (*Identity,
 		return nil, fmt.Errorf("error decoding claims: %w", err)
 	}
 
+	// go-oidc checks that the client ID is present. We have no other
+	// trusted audiences, even if azp identifies this client.
+	if len(idToken.Audience) != 1 {
+		return nil, errors.New("unexpected additional audience")
+	}
+	if azp, present := claims["azp"]; present && azp != a.config.ClientID {
+		return nil, errors.New("invalid authorized party")
+	}
 	identity := &Identity{
 		Subject: idToken.Subject,
 		Name:    firstString(claims, "name", "preferred_username", "email"),
@@ -322,7 +341,7 @@ func (a *oidcAuthenticator) safeReturnTo(returnTo string) string {
 	// A protocol relative path such as //evil.example or /\evil.example points
 	// at another host even though it starts with a slash: some browsers
 	// normalize a leading backslash to a second forward slash.
-	if returnTo == "" || strings.ContainsRune(returnTo, '\\') ||
+	if len(returnTo) > 1536 || returnTo == "" || strings.ContainsRune(returnTo, '\\') ||
 		!strings.HasPrefix(returnTo, "/") || strings.HasPrefix(returnTo, "//") {
 		return fallback
 	}
@@ -331,21 +350,13 @@ func (a *oidcAuthenticator) safeReturnTo(returnTo string) string {
 		return fallback
 	}
 	// Sending the user straight back to a login endpoint would loop.
-	if strings.HasPrefix(parsed.Path, a.config.RootURL+"/auth/") {
+	if !strings.HasPrefix(parsed.Path, fallback) || strings.ContainsAny(parsed.Path, "\\\r\n\t") ||
+		path.Clean(parsed.Path) != strings.TrimSuffix(parsed.Path, "/") ||
+		strings.HasPrefix(parsed.Path, a.config.RootURL+"/auth/") {
 		return fallback
 	}
 
 	return returnTo
-}
-
-// randomString returns 32 bytes of randomness, URL safe.
-func randomString() (string, error) {
-	buf := make([]byte, 32)
-	if _, err := rand.Read(buf); err != nil {
-		return "", fmt.Errorf("error reading random bytes: %w", err)
-	}
-
-	return base64.RawURLEncoding.EncodeToString(buf), nil
 }
 
 // firstString returns the first of the given claims that holds a non-empty
@@ -384,7 +395,8 @@ func claimStrings(claim any) []string {
 // isAPIRequest reports whether a request came from the app's own JavaScript, in
 // which case a redirect to the provider would be useless.
 func isAPIRequest(r *http.Request) bool {
-	return strings.Contains(r.URL.Path, "/api/") ||
+	_, rest, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
+	return strings.HasPrefix(rest, "api/") ||
 		strings.Contains(r.Header.Get("Accept"), "application/json") ||
 		r.Header.Get("X-Requested-With") == "XMLHttpRequest"
 }

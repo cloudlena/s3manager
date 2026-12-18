@@ -30,6 +30,10 @@ func TestSafeReturnTo(t *testing.T) {
 		{name: "login path would loop", returnTo: "/auth/login", expected: "/"},
 		{name: "callback path would loop", returnTo: "/auth/callback?code=x", expected: "/"},
 		{name: "root URL is kept", rootURL: "/s3", returnTo: "/s3/minio/buckets", expected: "/s3/minio/buckets"},
+		{name: "outside prefix", rootURL: "/s3", returnTo: "/other", expected: "/s3/"},
+		{name: "traversal", rootURL: "/s3", returnTo: "/s3/%2e%2e/other", expected: "/s3/"},
+		{name: "encoded slash", returnTo: "/%2fevil.example", expected: "/"},
+		{name: "encoded backslash", returnTo: "/%5Cevil.example", expected: "/"},
 		{name: "root URL fallback", rootURL: "/s3", returnTo: "https://evil.example", expected: "/s3/"},
 	}
 
@@ -134,6 +138,7 @@ func TestIsAPIRequest(t *testing.T) {
 		expected bool
 	}{
 		{name: "page", path: "/minio/buckets", expected: false},
+		{name: "folder named api", path: "/minio/buckets/photos/api/", expected: false},
 		{name: "api path", path: "/minio/api/buckets", expected: true},
 		{name: "json accept header", path: "/minio/buckets", header: map[string]string{"Accept": "application/json"}, expected: true},
 		{name: "XHR header", path: "/minio/buckets", header: map[string]string{"X-Requested-With": "XMLHttpRequest"}, expected: true},
@@ -207,6 +212,5 @@ func TestLogoutIsPostOnly(t *testing.T) {
 
 	post := httptest.NewRecorder()
 	router.ServeHTTP(post, httptest.NewRequest(http.MethodPost, LogoutPath, nil))
-	is.Equal(post.Code, http.StatusFound)
-	is.Equal(post.Header().Get("Location"), "/s3/")
+	is.Equal(post.Code, http.StatusUnauthorized)
 }

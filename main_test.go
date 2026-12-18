@@ -83,12 +83,19 @@ func TestDefaultAccess(t *testing.T) {
 	is.Equal(serve(h, "POST", buckets).Code, 201)
 	is.Equal(serve(h, "DELETE", buckets+"/photos").Code, 204)
 	is.Equal(serve(h, "GET", auth.LoginPath).Code, 404)
+	viewer := testHandler(t, auth.NewAnonymous(auth.RoleViewer), true)
+	is.Equal(serve(viewer, "GET", policy).Code, 200)
+	is.Equal(serve(viewer, "POST", buckets).Code, 403)
+	denied := testHandler(t, auth.NewAnonymous(auth.RoleNone), true)
+	is.Equal(serve(denied, "GET", "/primary/buckets").Code, 403)
+	is.Equal(serve(denied, "GET", policy).Code, 403)
 }
 
 // Simulate the browser's authorization step by associating a one-use code
 // with the parameters the app sent. The token and JWKS endpoints use real TLS.
 type authorization struct {
 	params url.Values
+	fault  string
 	role   string
 }
 
@@ -157,12 +164,31 @@ func mockProvider(t *testing.T, method string, override map[string]any) *provide
 			"iat": time.Now().Unix(), "exp": time.Now().Add(time.Minute).Unix(),
 			"nonce": a.params.Get("nonce"), "roles": []string{a.role},
 		}
+		switch a.fault {
+		case "nonce", "iss", "aud", "azp":
+			claims[a.fault] = "wrong"
+		case "exp":
+			claims["exp"] = time.Now().Add(-time.Minute).Unix()
+		case "sub", "iat":
+			delete(claims, a.fault)
+		case "extra audience with azp":
+			claims["azp"] = "app"
+			claims["aud"] = []string{"app", "other"}
+		case "multiple audiences":
+			claims["aud"] = []string{"app", "other"}
+		}
 		signed, err := jwt.Signed(signer).Claims(claims).Serialize()
 		if err != nil {
 			t.Error(err)
 			return
 		}
+		if a.fault == "signature" {
+			signed = signed[:strings.LastIndex(signed, ".")] + ".AAAA"
+		}
 		response := map[string]string{"access_token": "opaque", "token_type": "Bearer", "id_token": signed}
+		if a.fault == "missing" {
+			delete(response, "id_token")
+		}
 		_ = json.NewEncoder(w).Encode(response)
 	})
 	p.Server = httptest.NewTLSServer(mux)
@@ -179,10 +205,10 @@ func mockProvider(t *testing.T, method string, override map[string]any) *provide
 	return p
 }
 
-func (p *provider) login(t *testing.T, h http.Handler, role string) *httptest.ResponseRecorder {
+func (p *provider) login(t *testing.T, h http.Handler, role, fault string, old ...*http.Cookie) *httptest.ResponseRecorder {
 	t.Helper()
 	is := is.New(t)
-	start := serve(h, "GET", "/auth/login?return_to=/primary/buckets")
+	start := serve(h, "GET", "/auth/login?return_to=/primary/buckets", old...)
 	is.Equal(start.Code, 302)
 	location, err := url.Parse(start.Header().Get("Location"))
 	is.NoErr(err)
@@ -198,11 +224,38 @@ func (p *provider) login(t *testing.T, h http.Handler, role string) *httptest.Re
 	pending := start.Result().Cookies()[0]
 	is.True(pending.HttpOnly && pending.Secure && pending.SameSite == http.SameSiteLaxMode)
 	state := q.Get("state")
+	switch fault {
+	case "state":
+		state = "wrong"
+	case "pkce":
+		q.Set("code_challenge", "wrong")
+	case "cookie":
+		pending.Value += "x"
+	}
 	code := rand.Text()
-	p.codes.Store(code, authorization{q, role})
+	p.codes.Store(code, authorization{q, fault, role})
 	callback := "/auth/callback?state=" + state + "&code=" + code
-	w := serve(h, "GET", callback, pending)
-	is.Equal(w.Header().Get("Location"), "/primary/buckets")
+	switch fault {
+	case "duplicate state":
+		callback += "&state=" + state
+	case "duplicate code":
+		callback += "&code=" + code
+	case "provider error":
+		callback += "&error=access_denied"
+	}
+	w := serve(h, "GET", callback, append(old, pending)...)
+	if fault == "state" || fault == "cookie" || fault == "duplicate state" || fault == "duplicate code" {
+		is.Equal(len(w.Result().Cookies()), 0)
+		_, unused := p.codes.Load(code)
+		is.True(unused)
+	}
+	if fault == "" && w.Code == 302 {
+		is.Equal(w.Header().Get("Location"), "/primary/buckets")
+		// Clearing the login cookie prevents a second callback in the browser.
+		is.Equal(serve(h, "GET", callback, w.Result().Cookies()...).Code, 400)
+		// Replaying the original cookie still requires an unused authorization code.
+		is.Equal(serve(h, "GET", callback, pending).Code, 401)
+	}
 	return w
 }
 
@@ -220,7 +273,7 @@ func sessionCookie(t *testing.T, w *httptest.ResponseRecorder) *http.Cookie {
 	return nil
 }
 
-func TestOIDCPublicClient(t *testing.T) {
+func TestOIDCRoutes(t *testing.T) {
 	is := is.New(t)
 	p := mockProvider(t, "none", nil)
 	cfg := p.config
@@ -231,7 +284,75 @@ func TestOIDCPublicClient(t *testing.T) {
 	a, err := auth.New(t.Context(), cfg)
 	is.NoErr(err)
 	h := testHandler(t, a, true)
-	sessionCookie(t, p.login(t, h, "read"))
+	anonymous := httptest.NewRecorder()
+	h.ServeHTTP(anonymous, httptest.NewRequest("POST", buckets, nil))
+	is.Equal(anonymous.Code, http.StatusUnauthorized)
+	for _, path := range []string{"/", "/primary/buckets", "/primary/buckets/photos"} {
+		is.Equal(serve(h, "GET", path).Code, 302)
+	}
+	object := buckets + "/photos/objects/img"
+	for _, path := range []string{policy, object, object + "/url", object + "/public-access", object + "/metadata"} {
+		is.Equal(serve(h, "GET", path).Code, 401)
+	}
+	is.Equal(serve(h, "POST", buckets+"/photos/objects/bulk-download").Code, 401)
+	viewer := sessionCookie(t, p.login(t, h, "read", ""))
+	page := serve(h, "GET", "/primary/buckets", viewer)
+	is.Equal(page.Code, 200)
+	is.Equal(page.Header().Get("Cache-Control"), "no-store")
+	is.True(strings.Contains(page.Body.String(), "Example User"))
+	is.True(!strings.Contains(page.Body.String(), "Create bucket"))
+	is.Equal(serve(h, "GET", policy, viewer).Code, 200)
+	// Bulk download uses POST but is a read operation. An empty selection
+	// should reach the handler and fail validation, not authorization.
+	is.Equal(serve(h, "POST", buckets+"/photos/objects/bulk-download?keys=[]", viewer).Code, 400)
+	for _, route := range []struct{ method, path string }{
+		{"POST", buckets}, {"POST", buckets + "/photos/objects"}, {"PUT", policy},
+		{"DELETE", buckets + "/photos"}, {"POST", "/1/api/buckets/photos/objects/bulk-delete"},
+	} {
+		is.Equal(serve(h, route.method, route.path).Code, 401)
+		is.Equal(serve(h, route.method, route.path, viewer).Code, 403)
+	}
+	writer := sessionCookie(t, p.login(t, h, "write", "", viewer))
+	is.True(writer.Value != viewer.Value)
+	is.Equal(serve(h, "POST", buckets, writer).Code, 201)
+	is.Equal(serve(h, "PUT", policy, writer).Code, 204)
+	is.Equal(serve(h, "DELETE", buckets+"/photos", writer).Code, 204)
+	disabled := testHandler(t, a, false)
+	for method, path := range map[string]string{"DELETE": buckets + "/photos", "POST": buckets + "/photos/objects/bulk-delete"} {
+		status := serve(disabled, method, path, writer).Code
+		is.True(status == 404 || status == 405)
+	}
+	for _, path := range []string{auth.LogoutPath, buckets} {
+		req := httptest.NewRequest("POST", origin+path, nil)
+		req.AddCookie(writer)
+		for _, source := range []string{"", "https://external.example.org", "http://app.example.org"} {
+			req.Header.Set("Origin", source)
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+			is.Equal(w.Code, 403)
+		}
+	}
+	logout := serve(h, "POST", auth.LogoutPath, writer)
+	is.Equal(logout.Code, 303)
+	is.Equal(logout.Header().Get("Location"), p.URL+"/logout?client_id=app&existing=yes")
+	is.Equal(logout.Result().Cookies()[0].MaxAge, -1)
+	is.Equal(serve(h, "GET", policy, logout.Result().Cookies()...).Code, 401)
+}
+
+func TestLocalLogout(t *testing.T) {
+	is := is.New(t)
+	p := mockProvider(t, "none", map[string]any{"end_session_endpoint": ""})
+	a, err := auth.New(t.Context(), p.config)
+	is.NoErr(err)
+	h := testHandler(t, a, true)
+	user := sessionCookie(t, p.login(t, h, "read", ""))
+	logout := serve(h, "POST", auth.LogoutPath, user)
+	is.Equal(logout.Code, http.StatusOK)
+	is.Equal(logout.Header().Get("Location"), "")
+	cleared := logout.Result().Cookies()[0]
+	is.Equal(cleared.Name, user.Name)
+	is.Equal(cleared.Path, user.Path)
+	is.Equal(cleared.MaxAge, -1)
 }
 
 func TestOIDCConfidential(t *testing.T) {
@@ -242,7 +363,32 @@ func TestOIDCConfidential(t *testing.T) {
 			a, err := auth.New(t.Context(), p.config)
 			is.NoErr(err)
 			h := testHandler(t, a, true)
-			sessionCookie(t, p.login(t, h, "read"))
+			sessionCookie(t, p.login(t, h, "read", ""))
+		})
+	}
+}
+
+func TestOIDCRejectedLogin(t *testing.T) {
+	p := mockProvider(t, "none", nil)
+	a, err := auth.New(t.Context(), p.config)
+	is.New(t).NoErr(err)
+	h := testHandler(t, a, true)
+	for fault, status := range map[string]int{
+		"state": 400, "nonce": 400, "cookie": 400, "pkce": 401,
+		"duplicate state": 400, "duplicate code": 400, "provider error": 400,
+		"iss": 401, "aud": 401, "exp": 401, "sub": 401, "azp": 401,
+		"extra audience with azp": 401, "iat": 401,
+		"multiple audiences": 401, "signature": 401, "missing": 401, "unmapped": 403,
+	} {
+		t.Run(fault, func(t *testing.T) {
+			is := is.New(t)
+			role := "write"
+			if fault == "unmapped" {
+				role = "unknown"
+			}
+			w := p.login(t, h, role, fault)
+			is.Equal(w.Code, status)
+			is.Equal(serve(h, "GET", policy, w.Result().Cookies()...).Code, 401)
 		})
 	}
 }

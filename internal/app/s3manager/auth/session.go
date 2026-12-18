@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"net/http"
@@ -90,10 +91,19 @@ func newSessionStore(key []byte, path string, secure bool, maxAge int) *sessionS
 	}
 }
 
+// Prevent a sibling subdomain from supplying either cookie when the app
+// owns the entire host. The __Host- prefix requires Secure and Path=/.
+func (s *sessionStore) cookieName(name string) string {
+	if s.secure && s.path == "/" {
+		return "__Host-" + name
+	}
+	return name
+}
+
 // identity returns the identity stored in the request's session cookie, or nil
 // if there is none or the cookie could not be decrypted.
 func (s *sessionStore) identity(r *http.Request) *Identity {
-	session, err := s.users.Get(r, userSessionName)
+	session, err := s.users.Get(r, s.cookieName(userSessionName))
 	if err != nil || session.IsNew {
 		return nil
 	}
@@ -119,7 +129,7 @@ func (s *sessionStore) identity(r *http.Request) *Identity {
 // login, and a user in many groups would push the cookie past the 4096 bytes
 // securecookie allows, making the login fail.
 func (s *sessionStore) saveIdentity(w http.ResponseWriter, r *http.Request, identity *Identity) error {
-	session, _ := s.users.Get(r, userSessionName)
+	session, _ := s.users.Get(r, s.cookieName(userSessionName))
 	session.Options = s.cookieOptions(s.maxAge)
 	session.Values = map[any]any{
 		keySubject: identity.Subject,
@@ -137,7 +147,7 @@ func (s *sessionStore) saveIdentity(w http.ResponseWriter, r *http.Request, iden
 
 // clearIdentity expires the session cookie.
 func (s *sessionStore) clearIdentity(w http.ResponseWriter, r *http.Request) error {
-	session, _ := s.users.Get(r, userSessionName)
+	session, _ := s.users.Get(r, s.cookieName(userSessionName))
 	session.Options = s.cookieOptions(-1)
 	session.Values = map[any]any{}
 
@@ -150,7 +160,7 @@ func (s *sessionStore) clearIdentity(w http.ResponseWriter, r *http.Request) err
 
 // saveLogin remembers the state of a login that is about to start.
 func (s *sessionStore) saveLogin(w http.ResponseWriter, r *http.Request, l login) error {
-	session, _ := s.logins.Get(r, loginSessionName)
+	session, _ := s.logins.Get(r, s.cookieName(loginSessionName))
 	session.Options = s.cookieOptions(loginMaxAge)
 	session.Values = map[any]any{
 		keyState:    l.State,
@@ -166,10 +176,10 @@ func (s *sessionStore) saveLogin(w http.ResponseWriter, r *http.Request, l login
 	return nil
 }
 
-// takeLogin returns the pending login state and expires its cookie, so that a
-// callback can only ever be completed once.
-func (s *sessionStore) takeLogin(w http.ResponseWriter, r *http.Request) (login, error) {
-	session, err := s.logins.Get(r, loginSessionName)
+// Only expire the login cookie for a matching callback. A stale callback
+// from another tab must not discard a newer login.
+func (s *sessionStore) takeLogin(w http.ResponseWriter, r *http.Request, state string) (login, error) {
+	session, err := s.logins.Get(r, s.cookieName(loginSessionName))
 	if err != nil {
 		return login{}, fmt.Errorf("error reading login state: %w", err)
 	}
@@ -182,15 +192,14 @@ func (s *sessionStore) takeLogin(w http.ResponseWriter, r *http.Request) (login,
 	l.Nonce, _ = session.Values[keyNonce].(string)
 	l.Verifier, _ = session.Values[keyVerifier].(string)
 	l.ReturnTo, _ = session.Values[keyReturnTo].(string)
+	if l.State == "" || l.Nonce == "" || l.Verifier == "" || subtle.ConstantTimeCompare([]byte(l.State), []byte(state)) != 1 {
+		return login{}, errNoPendingLogin
+	}
 
 	session.Options = s.cookieOptions(-1)
 	session.Values = map[any]any{}
 	if err := session.Save(r, w); err != nil {
 		return login{}, fmt.Errorf("error clearing login state: %w", err)
-	}
-
-	if l.State == "" {
-		return login{}, errNoPendingLogin
 	}
 
 	return l, nil

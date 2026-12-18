@@ -17,8 +17,8 @@ type Authenticator interface {
 	Authenticate(w http.ResponseWriter, r *http.Request) (*Identity, bool)
 
 	// RegisterRoutes mounts the endpoints the authenticator needs to complete a
-	// login, such as a redirect target or a logout route. These routes are
-	// always reachable without being authenticated.
+	// login, such as a redirect target or a logout route. The authenticator
+	// protects any route that needs an active session.
 	RegisterRoutes(router *mux.Router)
 }
 
