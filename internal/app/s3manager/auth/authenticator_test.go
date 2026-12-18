@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/cloudlena/s3manager/internal/app/s3manager/auth"
@@ -103,63 +104,38 @@ func TestNewRejectsUnknownProvider(t *testing.T) {
 // TestNewOIDCRequiresConfiguration makes sure a half configured deployment
 // fails loudly at start-up instead of at the first login.
 func TestNewOIDCRequiresConfiguration(t *testing.T) {
-	tests := []struct {
-		name   string
-		config auth.Config
-	}{
-		{
-			name:   "no issuer",
-			config: auth.Config{Provider: auth.ProviderOIDC, SessionSecret: "secret"},
-		},
-		{
-			name: "no client ID",
-			config: auth.Config{
-				Provider:      auth.ProviderOIDC,
-				SessionSecret: "secret",
-				OIDC:          auth.OIDCConfig{Issuer: "https://example.com"},
-			},
-		},
-		{
-			name: "no redirect URL",
-			config: auth.Config{
-				Provider:      auth.ProviderOIDC,
-				SessionSecret: "secret",
-				OIDC:          auth.OIDCConfig{Issuer: "https://example.com", ClientID: "s3manager"},
-			},
-		},
-		{
-			name: "no session secret",
-			config: auth.Config{
-				Provider: auth.ProviderOIDC,
-				OIDC: auth.OIDCConfig{
-					Issuer:      "https://example.com",
-					ClientID:    "s3manager",
-					RedirectURL: "https://s3.example.com/auth/callback",
-				},
-			},
-		},
-		{
-			name: "default role without any group",
-			config: auth.Config{
-				Provider:      auth.ProviderOIDC,
-				SessionSecret: "secret",
-				OIDC: auth.OIDCConfig{
-					Issuer:      "https://example.com",
-					ClientID:    "s3manager",
-					RedirectURL: "https://s3.example.com/auth/callback",
-					DefaultRole: auth.RoleWriter,
-				},
-			},
-		},
+	valid := auth.Config{
+		Provider:      auth.ProviderOIDC,
+		SessionSecret: "0123456789abcdef0123456789abcdef",
+		OIDC: auth.OIDCConfig{Issuer: "https://issuer.example.org", ClientID: "app", RedirectURL: "https://app.example.org/auth/callback",
+			RoleClaim: "groups", ViewerGroups: []string{"read"}, CookieSecure: true, SessionMaxAge: 60},
 	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
+	for name, change := range map[string]func(*auth.Config){
+		"no issuer":                   func(c *auth.Config) { c.OIDC.Issuer = "" },
+		"insecure issuer":             func(c *auth.Config) { c.OIDC.Issuer = "http://issuer.example.org" },
+		"no client ID":                func(c *auth.Config) { c.OIDC.ClientID = " " },
+		"no redirect":                 func(c *auth.Config) { c.OIDC.RedirectURL = "" },
+		"wrong prefix":                func(c *auth.Config) { c.OIDC.RootURL = "/s3" },
+		"insecure redirect":           func(c *auth.Config) { c.OIDC.RedirectURL = "http://app.example.org/auth/callback" },
+		"insecure cookie":             func(c *auth.Config) { c.OIDC.CookieSecure = false },
+		"missing secret":              func(c *auth.Config) { c.SessionSecret = "" },
+		"short secret":                func(c *auth.Config) { c.SessionSecret = "secret" },
+		"no role claim":               func(c *auth.Config) { c.OIDC.RoleClaim = "" },
+		"no groups":                   func(c *auth.Config) { c.OIDC.ViewerGroups = nil },
+		"default role without groups": func(c *auth.Config) { c.OIDC.ViewerGroups = nil; c.OIDC.DefaultRole = auth.RoleWriter },
+		"no expiry":                   func(c *auth.Config) { c.OIDC.SessionMaxAge = 0 },
+		"invalid expiry":              func(c *auth.Config) { c.OIDC.SessionMaxAge = -1 },
+		"bad CA":                      func(c *auth.Config) { c.OIDC.CACert = "invalid" },
+		"missing CA file":             func(c *auth.Config) { c.OIDC.CAFile = "missing.pem" },
+		"two CA settings":             func(c *auth.Config) { c.OIDC.CAFile = "ca.pem"; c.OIDC.CACert = "pem" },
+	} {
+		t.Run(name, func(t *testing.T) {
 			is := is.New(t)
-
-			_, err := auth.New(context.Background(), test.config)
-
-			is.True(err != nil) // an incomplete configuration should fail
+			cfg := valid
+			change(&cfg)
+			_, err := auth.New(t.Context(), cfg)
+			is.True(err != nil)
+			is.True(!strings.Contains(err.Error(), "discovering")) // fail before network access
 		})
 	}
 }

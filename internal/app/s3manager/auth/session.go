@@ -65,7 +65,7 @@ type sessionStore struct {
 }
 
 // newSessionStore returns a store that seals its cookies with the given key.
-// The key must be 32 bytes, giving AES-256 encryption on top of the signature.
+// Use separate 32-byte keys for authentication and encryption.
 // The session lasts maxAge seconds, after which the cookie is refused even if a
 // client keeps sending it.
 func newSessionStore(key []byte, path string, secure bool, maxAge int) *sessionStore {
@@ -76,9 +76,9 @@ func newSessionStore(key []byte, path string, secure bool, maxAge int) *sessionS
 	// A cookie store accepts cookies for 30 days by default, whatever the
 	// cookie's own expiry says, so a stolen cookie would outlive SESSION_MAX_AGE.
 	// MaxAge makes the codec reject anything older.
-	users := sessions.NewCookieStore(key, key)
+	users := sessions.NewCookieStore(key[:32], key[32:])
 	users.MaxAge(maxAge)
-	logins := sessions.NewCookieStore(key, key)
+	logins := sessions.NewCookieStore(key[:32], key[32:])
 	logins.MaxAge(loginMaxAge)
 
 	return &sessionStore{

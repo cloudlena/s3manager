@@ -32,6 +32,9 @@ type OIDCConfig struct {
 	// Issuer is the provider's issuer URL, from which its configuration is
 	// discovered.
 	Issuer string
+	// A deployment may supply additional PEM trust roots by file or value.
+	CAFile string
+	CACert string
 	// ClientID and ClientSecret identify this app at the provider.
 	ClientID     string
 	ClientSecret string
@@ -49,7 +52,7 @@ type OIDCConfig struct {
 	// DefaultRole applies to a user matching no configured group. It is
 	// RoleNone by default, which denies access.
 	DefaultRole Role
-	// SessionKey seals the session cookies. It must be 32 bytes.
+	// SessionKey seals the session cookies. It must be 64 bytes.
 	SessionKey []byte
 	// SessionMaxAge is how long a session cookie stays valid, in seconds.
 	SessionMaxAge int
@@ -60,11 +63,12 @@ type OIDCConfig struct {
 }
 
 // oidcAuthenticator logs users in through an OpenID Connect provider using the
-// authorization code flow with PKCE, and keeps the result in a session cookie.
+// authorization code flow with PKCE, and keeps the identity in a session cookie.
 // It only ever authenticates access to the app; the S3 credentials are
 // unrelated and stay server side.
 type oidcAuthenticator struct {
 	config   OIDCConfig
+	client   *http.Client
 	verifier *oidc.IDTokenVerifier
 	oauth    oauth2.Config
 	sessions *sessionStore
@@ -76,33 +80,66 @@ type oidcAuthenticator struct {
 // for it. Discovery happens once at start-up, so a provider that is unreachable
 // fails the app fast instead of at the first login.
 func NewOIDC(ctx context.Context, config OIDCConfig) (Authenticator, error) {
-	if len(config.SessionKey) != 32 {
-		return nil, errors.New("session key must be 32 bytes")
+	if err := config.validate(); err != nil {
+		return nil, err
 	}
+	client, err := providerClient(config)
+	if err != nil {
+		return nil, err
+	}
+	ctx = oidc.ClientContext(ctx, client)
 
 	provider, err := oidc.NewProvider(ctx, config.Issuer)
 	if err != nil {
 		return nil, fmt.Errorf("error discovering OIDC provider %s: %w", config.Issuer, err)
 	}
 
-	// The end session endpoint is not part of go-oidc's provider struct, so it
-	// is read from the raw discovery document.
+	// Read additional metadata that Provider.Endpoint does not expose.
 	var discovery struct {
-		EndSessionEndpoint string `json:"end_session_endpoint"`
+		EndSessionEndpoint string   `json:"end_session_endpoint"`
+		JWKS               string   `json:"jwks_uri"`
+		Methods            []string `json:"token_endpoint_auth_methods_supported"`
+		Challenges         []string `json:"code_challenge_methods_supported"`
 	}
 	if err := provider.Claims(&discovery); err != nil {
 		return nil, fmt.Errorf("error reading OIDC discovery document: %w", err)
 	}
 
+	endpoint := provider.Endpoint()
+	if !validEndpoint(endpoint.AuthURL) || !validEndpoint(endpoint.TokenURL) ||
+		!validEndpoint(discovery.JWKS) || (discovery.EndSessionEndpoint != "" && !validEndpoint(discovery.EndSessionEndpoint)) {
+		return nil, errors.New("missing or insecure OIDC discovery endpoint")
+	}
+	if discovery.Challenges != nil && !slices.Contains(discovery.Challenges, "S256") {
+		return nil, errors.New("OIDC provider does not advertise S256 PKCE")
+	}
+	// Avoid oauth2's default probe with HTTP Basic and an empty password.
+	switch {
+	case config.ClientSecret == "":
+		endpoint.AuthStyle = oauth2.AuthStyleInParams
+	case slices.Contains(discovery.Methods, "client_secret_basic"):
+		endpoint.AuthStyle = oauth2.AuthStyleInHeader
+	case slices.Contains(discovery.Methods, "client_secret_post"):
+		endpoint.AuthStyle = oauth2.AuthStyleInParams
+	case len(discovery.Methods) > 0:
+		return nil, errors.New("provider does not support client secret authentication")
+	}
+	scopes := []string{oidc.ScopeOpenID}
+	for _, scope := range strings.Fields(strings.Join(config.Scopes, " ")) {
+		if !slices.Contains(scopes, scope) {
+			scopes = append(scopes, scope)
+		}
+	}
 	return &oidcAuthenticator{
+		client:   client,
 		config:   config,
 		verifier: provider.Verifier(&oidc.Config{ClientID: config.ClientID}),
 		oauth: oauth2.Config{
 			ClientID:     config.ClientID,
 			ClientSecret: config.ClientSecret,
-			Endpoint:     provider.Endpoint(),
+			Endpoint:     endpoint,
 			RedirectURL:  config.RedirectURL,
-			Scopes:       append([]string{oidc.ScopeOpenID}, config.Scopes...),
+			Scopes:       scopes,
 		},
 		sessions:      newSessionStore(config.SessionKey, config.RootURL, config.CookieSecure, config.SessionMaxAge),
 		endSessionURL: discovery.EndSessionEndpoint,
@@ -185,7 +222,8 @@ func (a *oidcAuthenticator) handleCallback(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	token, err := a.oauth.Exchange(r.Context(), query.Get("code"), oauth2.VerifierOption(pending.Verifier))
+	ctx := oidc.ClientContext(r.Context(), a.client)
+	token, err := a.oauth.Exchange(ctx, query.Get("code"), oauth2.VerifierOption(pending.Verifier))
 	if err != nil {
 		httpError(w, "error exchanging authorization code", err)
 		return
@@ -195,7 +233,7 @@ func (a *oidcAuthenticator) handleCallback(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "Login failed: provider returned no ID token", http.StatusBadGateway)
 		return
 	}
-	idToken, err := a.verifier.Verify(r.Context(), rawIDToken)
+	idToken, err := a.verifier.Verify(ctx, rawIDToken)
 	if err != nil {
 		httpError(w, "error verifying ID token", err)
 		return

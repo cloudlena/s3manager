@@ -2,7 +2,7 @@ package auth
 
 import (
 	"context"
-	"crypto/sha256"
+	"crypto/sha512"
 	"errors"
 	"fmt"
 	"strings"
@@ -24,8 +24,7 @@ type Config struct {
 	// none. It is RoleWriter by default, so that the feature flags alone decide
 	// what an open deployment offers, exactly as before authentication existed.
 	AnonymousRole Role
-	// SessionSecret seals the session cookies. Any length is accepted; the key
-	// is derived from it. It must be the same across all replicas of the app.
+	// SessionSecret protects the session cookies.
 	SessionSecret string
 	// OIDC configures the OpenID Connect provider.
 	OIDC OIDCConfig
@@ -54,31 +53,19 @@ func New(ctx context.Context, config Config) (Authenticator, error) {
 func newOIDCFromConfig(ctx context.Context, config Config) (Authenticator, error) {
 	oidcConfig := config.OIDC
 
-	switch {
-	case oidcConfig.Issuer == "":
-		return nil, errors.New("OIDC_ISSUER is required when AUTH_PROVIDER is oidc")
-	case oidcConfig.ClientID == "":
-		return nil, errors.New("OIDC_CLIENT_ID is required when AUTH_PROVIDER is oidc")
-	case oidcConfig.RedirectURL == "":
-		return nil, errors.New("OIDC_REDIRECT_URL is required when AUTH_PROVIDER is oidc")
-	case config.SessionSecret == "":
-		// A generated key would silently log everybody out on every restart and
-		// break any deployment running more than one replica.
-		return nil, errors.New("SESSION_SECRET is required when authentication is enabled")
+	if len(strings.TrimSpace(config.SessionSecret)) < 32 {
+		return nil, errors.New("SESSION_SECRET must contain at least 32 bytes of random data")
 	}
-	if oidcConfig.DefaultRole > RoleNone && len(oidcConfig.ViewerGroups) == 0 && len(oidcConfig.WriterGroups) == 0 {
-		return nil, errors.New("OIDC_DEFAULT_ROLE grants access to everyone the provider authenticates; configure OIDC_VIEWER_GROUPS or OIDC_WRITER_GROUPS, or set it to none")
-	}
-
+	// Also accept the standard discovery URL, keeping issuer checks enabled.
+	oidcConfig.Issuer = strings.TrimSuffix(oidcConfig.Issuer, "/.well-known/openid-configuration")
 	oidcConfig.SessionKey = deriveSessionKey(config.SessionSecret)
 
 	return NewOIDC(ctx, oidcConfig)
 }
 
-// deriveSessionKey turns a secret of any length into the 32 byte key the
-// cookie store needs.
+// deriveSessionKey turns the configured secret into separate signing and encryption keys.
 func deriveSessionKey(secret string) []byte {
-	key := sha256.Sum256([]byte(secret))
+	key := sha512.Sum512([]byte(secret))
 
 	return key[:]
 }

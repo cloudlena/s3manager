@@ -4,10 +4,12 @@ import (
 	"context"
 	"embed"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 	_ "time/tzdata"
@@ -81,47 +83,48 @@ func parseConfiguration() configuration {
 // parseAuthConfiguration reads how access to the app itself is guarded. None of
 // it touches the S3 credentials, which stay server side.
 func parseAuthConfiguration(rootURL string) auth.Config {
-	anonymousRole, err := auth.ParseRole(viper.GetString("AUTH_ANONYMOUS_ROLE"))
-	if err != nil {
-		log.Fatalf("invalid AUTH_ANONYMOUS_ROLE: %s", err)
+	provider := strings.ToLower(viper.GetString("AUTH_PROVIDER"))
+	if provider != auth.ProviderOIDC {
+		role, err := auth.ParseRole(viper.GetString("AUTH_ANONYMOUS_ROLE"))
+		if err != nil {
+			log.Fatalf("invalid AUTH_ANONYMOUS_ROLE: %s", err)
+		}
+		return auth.Config{Provider: provider, AnonymousRole: role}
 	}
+
 	defaultRole, err := auth.ParseRole(viper.GetString("OIDC_DEFAULT_ROLE"))
 	if err != nil {
 		log.Fatalf("invalid OIDC_DEFAULT_ROLE: %s", err)
 	}
+	secure, err := strconv.ParseBool(viper.GetString("SESSION_COOKIE_SECURE"))
+	if err != nil {
+		log.Fatalf("invalid SESSION_COOKIE_SECURE: %s", err)
+	}
+	maxAge, err := strconv.Atoi(viper.GetString("SESSION_MAX_AGE"))
+	if err != nil {
+		log.Fatalf("invalid SESSION_MAX_AGE: %s", err)
+	}
 
 	return auth.Config{
-		Provider:      viper.GetString("AUTH_PROVIDER"),
-		AnonymousRole: anonymousRole,
+		Provider:      provider,
 		SessionSecret: viper.GetString("SESSION_SECRET"),
 		OIDC: auth.OIDCConfig{
 			Issuer:        viper.GetString("OIDC_ISSUER"),
+			CAFile:        viper.GetString("OIDC_CA_CERT_FILE"),
+			CACert:        viper.GetString("OIDC_CA_CERT"),
 			ClientID:      viper.GetString("OIDC_CLIENT_ID"),
 			ClientSecret:  viper.GetString("OIDC_CLIENT_SECRET"),
 			RedirectURL:   viper.GetString("OIDC_REDIRECT_URL"),
-			Scopes:        splitList(viper.GetString("OIDC_SCOPES")),
+			Scopes:        parseList(viper.GetString("OIDC_SCOPES")),
 			RoleClaim:     viper.GetString("OIDC_ROLE_CLAIM"),
-			ViewerGroups:  splitList(viper.GetString("OIDC_VIEWER_GROUPS")),
-			WriterGroups:  splitList(viper.GetString("OIDC_WRITER_GROUPS")),
+			ViewerGroups:  parseList(viper.GetString("OIDC_VIEWER_GROUPS")),
+			WriterGroups:  parseList(viper.GetString("OIDC_WRITER_GROUPS")),
 			DefaultRole:   defaultRole,
-			SessionMaxAge: viper.GetInt("SESSION_MAX_AGE"),
+			SessionMaxAge: maxAge,
 			RootURL:       rootURL,
-			CookieSecure:  viper.GetBool("SESSION_COOKIE_SECURE"),
+			CookieSecure:  secure,
 		},
 	}
-}
-
-// splitList reads a comma separated configuration value, ignoring empty and
-// padded entries.
-func splitList(value string) []string {
-	var values []string
-	for _, entry := range strings.Split(value, ",") {
-		if entry = strings.TrimSpace(entry); entry != "" {
-			values = append(values, entry)
-		}
-	}
-
-	return values
 }
 
 // parseS3Instances reads the S3 instances from numbered environment variables
@@ -215,6 +218,32 @@ func main() {
 		log.Fatal(fmt.Errorf("error setting up authentication: %w", err))
 	}
 
+	handler := newHandler(instances, templates, statics, opts, authenticator)
+	srv := &http.Server{
+		Addr:         ":" + configuration.Port,
+		Handler:      requestLogger(os.Stdout, handler),
+		ReadTimeout:  configuration.Timeout,
+		WriteTimeout: configuration.Timeout,
+	}
+
+	log.Printf("serving %d S3 instance(s) on port %s", len(instances), configuration.Port)
+	log.Fatal(srv.ListenAndServe())
+}
+
+// Keep authorization codes and state out of the access log. The handler
+// reads the original query from URL, independently of the logged RequestURI.
+func requestLogger(out io.Writer, handler http.Handler) http.Handler {
+	logged := logging.Handler(out)(handler)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == auth.CallbackPath {
+			r = r.WithContext(r.Context())
+			r.RequestURI = auth.CallbackPath
+		}
+		logged.ServeHTTP(w, r)
+	})
+}
+
+func newHandler(instances s3manager.S3Instances, templates, statics fs.FS, opts s3manager.Options, authenticator auth.Authenticator) http.Handler {
 	// withInstance binds a handler that operates on a single S3 client to the
 	// instance addressed by the request.
 	withInstance := func(handler func(s3manager.S3) http.HandlerFunc) http.Handler {
@@ -268,15 +297,5 @@ func main() {
 	app.Handle("/{instance}/api/buckets/{bucketName}/policy", withInstance(s3manager.HandleGetBucketPolicy)).Methods(http.MethodGet)
 	app.Handle("/{instance}/api/buckets/{bucketName}/policy", writer(withInstance(s3manager.HandlePutBucketPolicy))).Methods(http.MethodPut)
 
-	handler := http.NewCrossOriginProtection().Handler(r)
-
-	srv := &http.Server{
-		Addr:         ":" + configuration.Port,
-		Handler:      logging.Handler(os.Stdout)(handler),
-		ReadTimeout:  configuration.Timeout,
-		WriteTimeout: configuration.Timeout,
-	}
-
-	log.Printf("serving %d S3 instance(s) on port %s", len(instances), configuration.Port)
-	log.Fatal(srv.ListenAndServe())
+	return http.NewCrossOriginProtection().Handler(r)
 }
