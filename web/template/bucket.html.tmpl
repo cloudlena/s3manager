@@ -52,7 +52,7 @@
                 <li>
                     <a onclick="openPolicyDialog()">
                         <i>description</i>
-                        <span>Edit policy</span>
+                        <span>{{ if .CanWrite }}Edit policy{{ else }}View policy{{ end }}</span>
                     </a>
                 </li>
                 {{- /* Only an empty bucket can be deleted, which an unsearched
@@ -410,8 +410,10 @@
 </div>
 {{ end }}
 
+{{ if .CanWrite }}
 <input type="file" id="upload-file-input" name="file" multiple hidden>
 <input type="file" id="upload-folder-input" webkitdirectory multiple hidden>
+{{ end }}
 
 <dialog class="modal" id="dialog-change-path">
     <h5>Change directory path</h5>
@@ -516,6 +518,7 @@
 </dialog>
 
 <dialog class="modal" id="dialog-edit-policy">
+    {{ if .CanWrite }}
     <h5>Edit bucket policy</h5>
 
     <nav>
@@ -596,6 +599,10 @@
         </div>
     </div>
 
+    {{ else }}
+    <h5>Bucket policy</h5>
+    <pre id="policy"></pre>
+    {{ end }}
     <div class="error-text" id="policy-error"></div>
 
     <nav class="right-align no-space">
@@ -1025,6 +1032,7 @@
 
     // --- Bucket policy --------------------------------------------------
 
+    {{ if .CanWrite }}
     // A policy may give a single value wherever it could give a list.
     function asArray(value) {
         return Array.isArray(value) ? value : [value];
@@ -1145,9 +1153,7 @@
             && !isPublicPolicy()
             && !document.getElementById("policy-user").value.trim();
         document.getElementById("advanced-editor-toggle").disabled = incomplete;
-        // The button is absent for users who may not write.
-        const saveButton = document.getElementById("save-policy-btn");
-        if (saveButton) saveButton.disabled = incomplete;
+        document.getElementById("save-policy-btn").disabled = incomplete;
     }
 
     function handlePolicyEditorToggle() {
@@ -1308,5 +1314,18 @@
         document.getElementById("policy").addEventListener("keydown", handleEditorKeydown);
         document.querySelectorAll(".policy-action").forEach(cb => cb.addEventListener("change", syncSimplePolicy));
     });
+    {{ else }}
+    async function openPolicyDialog() {
+        ui("#dialog-edit-policy");
+        const output = document.getElementById("policy");
+        output.textContent = "";
+        try {
+            const policy = await request("GET", bucketURL + "/policy");
+            output.textContent = policy ? JSON.stringify(policy, null, 2) : "No bucket policy.";
+        } catch (e) {
+            output.textContent = e.message;
+        }
+    }
+    {{ end }}
 </script>
 {{ end }}

@@ -726,7 +726,7 @@ func TestHandleBucketViewPaging(t *testing.T) {
 }
 
 func TestHandleBucketViewWriteAffordances(t *testing.T) {
-	affordances := []string{"Upload files", "Upload folder", "Save policy"}
+	affordances := []string{"Upload files", "Upload folder", "Edit policy", "Save policy", "Advanced editor", `onclick="bulkDelete()`}
 
 	for _, role := range []auth.Role{auth.RoleNone, auth.RoleViewer, auth.RoleWriter} {
 		t.Run(fmt.Sprintf("role %d", role), func(t *testing.T) {
@@ -763,6 +763,7 @@ func TestHandleBucketViewWriteAffordances(t *testing.T) {
 			is.NoErr(err)
 
 			is.Equal(resp.StatusCode, http.StatusOK) // status code
+			is.Equal(strings.Contains(string(body), "View policy"), role != auth.RoleWriter)
 			for _, text := range affordances {
 				is.Equal(strings.Contains(string(body), text), role == auth.RoleWriter) // offered to writers only
 			}

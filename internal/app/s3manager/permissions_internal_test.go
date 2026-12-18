@@ -69,7 +69,7 @@ func TestEffectiveOptionsKeepsPresentation(t *testing.T) {
 
 	opts := Options{
 		RootURL:       "/s3",
-		BucketName:    "bucket",
+		BucketNames:   []string{"bucket"},
 		ListRecursive: true,
 		ShowVersions:  true,
 		ShowMetadata:  true,
