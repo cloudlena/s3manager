@@ -52,7 +52,7 @@
                 <li>
                     <a onclick="openPolicyDialog()">
                         <i>description</i>
-                        <span>Edit policy</span>
+                        <span>{{ if .CanWrite }}Edit policy{{ else }}View policy{{ end }}</span>
                     </a>
                 </li>
                 {{- /* Only an empty bucket can be deleted, which an unsearched
@@ -386,6 +386,7 @@
         <i>add</i>
     </button>
     <menu id="fab-menu" class="top left no-wrap right-align transparent no-elevate">
+        {{ if .CanWrite }}
         <li>
             <button class="round" onclick="document.getElementById('upload-file-input').click()">
                 <i>upload</i>
@@ -398,6 +399,7 @@
                 <span>Upload folder</span>
             </button>
         </li>
+        {{ end }}
         <li>
             <button class="round" data-ui="#dialog-change-path">
                 <i>create_new_folder</i>
@@ -408,8 +410,10 @@
 </div>
 {{ end }}
 
+{{ if .CanWrite }}
 <input type="file" id="upload-file-input" name="file" multiple hidden>
 <input type="file" id="upload-folder-input" webkitdirectory multiple hidden>
+{{ end }}
 
 <dialog class="modal" id="dialog-change-path">
     <h5>Change directory path</h5>
@@ -514,6 +518,7 @@
 </dialog>
 
 <dialog class="modal" id="dialog-edit-policy">
+    {{ if .CanWrite }}
     <h5>Edit bucket policy</h5>
 
     <nav>
@@ -594,11 +599,17 @@
         </div>
     </div>
 
+    {{ else }}
+    <h5>Bucket policy</h5>
+    <pre id="policy"></pre>
+    {{ end }}
     <div class="error-text" id="policy-error"></div>
 
     <nav class="right-align no-space">
         <button class="transparent link" data-ui="#dialog-edit-policy">Cancel</button>
+        {{ if .CanWrite }}
         <button id="save-policy-btn" onclick="savePolicy()">Save policy</button>
+        {{ end }}
     </nav>
 </dialog>
 
@@ -1021,6 +1032,7 @@
 
     // --- Bucket policy --------------------------------------------------
 
+    {{ if .CanWrite }}
     // A policy may give a single value wherever it could give a list.
     function asArray(value) {
         return Array.isArray(value) ? value : [value];
@@ -1302,5 +1314,18 @@
         document.getElementById("policy").addEventListener("keydown", handleEditorKeydown);
         document.querySelectorAll(".policy-action").forEach(cb => cb.addEventListener("change", syncSimplePolicy));
     });
+    {{ else }}
+    async function openPolicyDialog() {
+        ui("#dialog-edit-policy");
+        const output = document.getElementById("policy");
+        output.textContent = "";
+        try {
+            const policy = await request("GET", bucketURL + "/policy");
+            output.textContent = policy ? JSON.stringify(policy, null, 2) : "No bucket policy.";
+        } catch (e) {
+            output.textContent = e.message;
+        }
+    }
+    {{ end }}
 </script>
 {{ end }}
