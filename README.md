@@ -90,60 +90,97 @@ These variables apply to the whole app and are never prefixed:
 
 #### Authentication
 
-By default the app is open: anyone who can reach it can use it, and the feature
-flags above alone decide what it offers. Setting `AUTH_PROVIDER` to `oidc` puts
-an OpenID Connect login in front of the whole app.
+Authentication is optional. With no new settings S3 Manager stays open and the
+existing feature flags apply. Set `AUTH_PROVIDER=oidc` to require login for
+every instance, page and S3 API route. Static assets and the login and callback
+routes remain public. Invalid settings or failed discovery stop startup.
 
-This only guards access to the web app. The S3 credentials stay server side and
-are never derived from the logged in user, so every user talks to S3 through the
-same configured credentials.
+**OIDC roles restrict S3 Manager functionality. They do not create individual
+S3 IAM identities or bucket-level permissions.** All users of an instance share
+its configured S3 credentials. Limit those credentials with S3 policies. Use
+separate deployments for teams that need different access to storage.
 
-- `AUTH_PROVIDER`: `none` or `oidc` (defaults to `none`)
-- `SESSION_SECRET`: Secret the session cookie is sealed with. Required when authentication is enabled, and it must be the same across all replicas
-- `SESSION_MAX_AGE`: How long a session stays valid, in seconds (defaults to `28800` — 8 hours)
-- `SESSION_COOKIE_SECURE`: Only send the session cookie over HTTPS (defaults to `true`; set to `false` to test over plain HTTP)
-- `OIDC_ISSUER`: The provider's issuer URL, from which its configuration is discovered
-- `OIDC_CLIENT_ID` / `OIDC_CLIENT_SECRET`: The client registered at the provider
-- `OIDC_REDIRECT_URL`: The app's public URL followed by `/auth/callback`, registered as a redirect URI at the provider
-- `OIDC_SCOPES`: Scopes requested in addition to `openid` (defaults to `profile,email`)
-- `OIDC_ROLE_CLAIM`: The ID token claim the role is read from (defaults to `groups`)
-- `OIDC_VIEWER_GROUPS`: Comma separated claim values granting the viewer role
-- `OIDC_WRITER_GROUPS`: Comma separated claim values granting the writer role
-- `OIDC_DEFAULT_ROLE`: Role for a user matching none of those groups (defaults to `none`, which denies access)
-- `AUTH_ANONYMOUS_ROLE`: Role everyone gets when `AUTH_PROVIDER` is `none` (`viewer` or `writer`, defaults to `writer`, which is the historical behaviour). `none` is refused at start-up, as nobody could log in to lift it; use `AUTH_PROVIDER=oidc` to restrict access
+| Variable | Meaning |
+| --- | --- |
+| `AUTH_PROVIDER` | `none` (default) or `oidc`. |
+| `AUTH_ANONYMOUS_ROLE` | With `none`, everyone gets `writer` (default) or `viewer`. A role of `none` prevents startup. |
+| `OIDC_ISSUER` | Required HTTPS issuer URL, including any tenant path. The standard URL ending in `/.well-known/openid-configuration` also works when removing that suffix gives the exact issuer. |
+| `OIDC_CLIENT_ID` | Required registered client ID. |
+| `OIDC_CLIENT_SECRET` | Omit for a public client. Supply the registered secret for a confidential client. |
+| `OIDC_REDIRECT_URL` | Required absolute public URL ending in `/auth/callback`. Include `ROOT_URL` before that path. Register this exact URL without a query or fragment. |
+| `OIDC_SCOPES` | Comma- or space-separated scopes, default `profile,email`. The app always requests `openid`. |
+| `OIDC_CA_CERT_FILE` | Optional path to a readable PEM CA bundle in the container or on the host running S3 Manager. |
+| `OIDC_CA_CERT` | Optional PEM bundle supplied directly, including line breaks. Choose either this or `OIDC_CA_CERT_FILE`. |
+| `OIDC_ROLE_CLAIM` | Top-level claim from the verified ID token, default `groups`. |
+| `OIDC_VIEWER_GROUPS` | Comma-separated values granting viewer access. |
+| `OIDC_WRITER_GROUPS` | Comma-separated values granting writer access. Configure at least one of the two group lists. |
+| `OIDC_DEFAULT_ROLE` | Unmatched users get `none` (default, HTTP 403), `viewer` or `writer`. A non-denying default grants access even when the claim is missing. |
+| `SESSION_SECRET` | Required for OIDC. Generate a private random secret of at least 32 bytes, for example with `openssl rand -hex 32`. Use a separate secret per deployment and share it across replicas. |
+| `SESSION_MAX_AGE` | Positive integer seconds, default `28800` (8 hours). The server enforces this limit even if the client keeps sending the cookie. |
+| `SESSION_COOKIE_SECURE` | Defaults to `true`. Only use `false` for local HTTP callbacks on `localhost`, `127.0.0.1` or `[::1]`. |
 
 ##### Roles
 
-- **viewer** may list buckets, browse, download and share objects, and read bucket policies
-- **writer** may additionally create buckets and objects, delete them, and write bucket policies
+Configure the provider to include an administrator-controlled claim in the
+**ID token**. Use an array of strings for group names containing spaces.
+S3 Manager splits a string claim on whitespace and compares values exactly,
+including case. A match in both lists gives writer access.
 
-A user who matches neither list is refused at login, unless `OIDC_DEFAULT_ROLE`
-says otherwise.
+- **Viewers** can browse, download, create presigned download links and read bucket policies.
+- **Writers** can also create buckets, upload objects, change policies and delete data where enabled.
 
-##### Roles cannot widen the configuration
+Roles apply across all configured instances. A writer cannot turn on a disabled
+feature such as deletion with `ALLOW_DELETE=false`. A presigned link can still
+be used outside the app after logout until the link expires. Restrict policy
+changes and object overwrites at S3 if writers must not have those capabilities.
 
-The feature flags are a global cap. A role only ever takes capabilities away; it
-can never enable something the deployment disabled. With `ALLOW_DELETE=false`
-the delete endpoints are not registered at all, so nobody can delete regardless
-of what the provider puts in their claims.
+##### Container example with a public client
 
-##### Example
+Register a public Authorization Code client, require PKCE with S256 and enable
+the scopes that supply your role claim. Configure the provider to issue the ID
+token for this client alone. Both client types use PKCE. The public
+client sends its ID without a secret. For a confidential client also pass
+`-e OIDC_CLIENT_SECRET` from a protected environment. The app supports HTTP
+Basic and providers advertising `client_secret_post`.
+
+The example uses Podman. The same commands work with Docker by replacing
+`podman` with `docker`. Export `ACCESS_KEY_ID` and `SECRET_ACCESS_KEY` for S3,
+place the provider CA in `id-ca.pem` and point an HTTPS reverse proxy for
+`files.example.org` at the local port.
 
 ```sh
-AUTH_PROVIDER=oidc
-SESSION_SECRET=a-long-random-string
-OIDC_ISSUER=https://keycloak.example.com/realms/main
-OIDC_CLIENT_ID=s3manager
-OIDC_CLIENT_SECRET=...
-OIDC_REDIRECT_URL=https://s3manager.example.com/auth/callback
-OIDC_VIEWER_GROUPS=s3-readers
-OIDC_WRITER_GROUPS=s3-admins
+podman build -f Containerfile -t s3manager:oidc .
+# Generate once and retain securely for subsequent starts.
+export SESSION_SECRET="$(openssl rand -hex 32)"
+podman run --rm -p 127.0.0.1:8080:8080 \
+  -e ENDPOINT=s3.example.org -e ACCESS_KEY_ID -e SECRET_ACCESS_KEY \
+  -e AUTH_PROVIDER=oidc -e SESSION_SECRET \
+  -e OIDC_ISSUER=https://id.example.org -e OIDC_CLIENT_ID=s3manager \
+  -e OIDC_REDIRECT_URL=https://files.example.org/auth/callback \
+  -e OIDC_SCOPES=profile,email,groups -e OIDC_ROLE_CLAIM=groups \
+  -e OIDC_VIEWER_GROUPS=readers -e OIDC_WRITER_GROUPS=writers \
+  -v "$PWD/id-ca.pem:/etc/oidc/ca.pem:ro" -e OIDC_CA_CERT_FILE=/etc/oidc/ca.pem \
+  s3manager:oidc
 ```
 
-The app uses the authorization code flow with PKCE and a nonce, verifies the ID
-token against the provider's published keys, and keeps the result in an
-encrypted, `HttpOnly` cookie. There is no session storage on the server, so the
-app stays stateless.
+The example mounts the PEM file read-only. Set `OIDC_CA_CERT_FILE` to its path
+inside the container. To supply inline PEM instead, replace the mount and
+file setting with `-e OIDC_CA_CERT="$(cat id-ca.pem)"`. Omit both settings
+when the provider already uses a trusted CA. Restart S3 Manager after changing
+the bundle.
+
+The optional bundle extends the system roots for discovery, token exchange and
+signing key retrieval. TLS verification stays enabled. S3 settings such as
+`SKIP_SSL_VERIFICATION` have no effect on OIDC. Browsers must also trust the
+provider and application certificates.
+
+##### Login and session security
+
+- The app signs and encrypts the session cookie. Replicas with the same configuration can validate it across restarts. A copied cookie remains usable after browser logout until expiry. Rotate `SESSION_SECRET` on all replicas to invalidate all sessions.
+- Serve the app on a dedicated HTTPS origin. Preserve the public Host and browser origin headers through proxies. If using a path prefix, strip it before forwarding and set `ROOT_URL` to the external prefix. Exclude callback query strings from proxy logs.
+- Login state expires after 10 minutes. S3 Manager checks state, nonce, signature, issuer, audience and expiration. The provider verifies the PKCE challenge. Cookies use `HttpOnly` and `SameSite=Lax`.
+- API requests without a session receive HTTP 401. Insufficient permissions return 403. For non-GET requests send the public `Origin` header or use a same-origin browser request. Logout requires POST to `/auth/logout`.
+- Logout clears the browser cookie and redirects to the provider's end-session endpoint if advertised. The provider may keep its own SSO session. Group changes take effect at the next login. Choose a short session lifetime if fast removal matters.
 
 ### Browsing large buckets
 
@@ -193,7 +230,7 @@ slsa-verifier verify-image docker.io/cloudlena/s3manager@sha256:... --source-uri
 
 ### Running behind a reverse proxy
 
-Everyone who can reach an S3 Manager can use all of its [S3 instances](#s3-instances), so to give each team only its own accounts, run one S3 Manager per team behind a reverse proxy that authenticates each location, and set each one's `ROOT_URL` to the location it is served under.
+Everyone with access to S3 Manager can use all of its [S3 instances](#s3-instances), so to give each team only its own accounts, run one S3 Manager per team behind a reverse proxy that authenticates each location, and set each one's `ROOT_URL` to the location it is served under.
 
 If the nginx configuration block looks like:
 
